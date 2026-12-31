@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/mice-core", "crates/mice-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+description = "Parallel Multiple Imputation by Chained Equations (FCS/MICE), Schafer MVN MCMC, and Rubin/Barnard-Rubin/LMRR estimation pooling in Pure Base Rust"
+readme = "README.md"
+keywords = ["econometrics", "multiple-imputation", "mice", "rubin-rules", "mcmc"]
+categories = ["science", "mathematics", "algorithms"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

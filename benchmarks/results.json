@@ -1,0 +1,47 @@
+{
+  "repo": "mice-rs",
+  "crate": "mice",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:00:54Z",
+  "primary_host": "m5",
+  "workload": {
+    "n_obs": 10000,
+    "m_imputations": 10,
+    "burn_in": 10,
+    "models": [
+      "regress",
+      "pmm(k=5,type=1)",
+      "logit",
+      "poisson",
+      "mi estimate: ols"
+    ],
+    "rust_threads": 10,
+    "host_logical_cpus": 10,
+    "python_threads": 1
+  },
+  "engines": {
+    "rust_m5": {
+      "median_ms": 123.36,
+      "scale_ms_median": 123.36,
+      "peak_rss_mib": 29.656,
+      "threads": 10,
+      "n_obs": 10000
+    },
+    "python_m5": {
+      "median_ms": 1111.029,
+      "scale_ms_median": 1111.029,
+      "peak_rss_mib": 98.312,
+      "threads": 1,
+      "n_obs": 10000
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 9.01
+  },
+  "parity": {
+    "max_abs_diff": 9.094947017729282e-13,
+    "max_rel_diff": 2.565116325328495e-07,
+    "rubin_d1_d2_d3_max_abs_diff": 9.094947017729282e-13,
+    "mvn_em_max_abs_diff": 1.7763568394002505e-14
+  }
+}
