@@ -17,6 +17,15 @@ pub enum AnalysisModel {
         /// Predictor variable column names.
         predictors: Vec<String>,
     },
+    /// Linear model with an alternative completed-data covariance.
+    RobustOls {
+        /// Dependent variable.
+        outcome: String,
+        /// Explanatory variables.
+        predictors: Vec<String>,
+        /// Completed-data variance estimator.
+        covariance: crate::Covariance,
+    },
     /// Binary logistic regression `outcome ~ 1 + predictors`.
     Logit {
         /// Binary dependent variable column name.
@@ -146,18 +155,25 @@ pub struct MultiTestResult {
     pub fmi: f64,
 }
 
-/// Pool a slice of `m >= 2` completed-data parameter estimates via Rubin (1987) + Barnard-Rubin (1999).
-pub fn pool_estimates(estimates: &[CompletedEstimate], alpha: f64) -> Result<PooledResult> {
+/// Point estimate and Rubin variance components without distribution evaluations.
+pub struct Moments {
+    /// Mean coefficients.
+    pub beta: Vec<f64>,
+    /// Within-imputation covariance.
+    pub within: Vec<f64>,
+    /// Between-imputation covariance.
+    pub between: Vec<f64>,
+    /// Rubin total covariance.
+    pub total: Vec<f64>,
+}
+
+/// Combine coefficients and full covariance matrices in row-major order.
+pub fn pool_moments(estimates: &[CompletedEstimate]) -> Result<Moments> {
     let m = estimates.len();
     if m < 2 {
         return Err(MiceError::InvalidInput(
             "mi estimate pooling requires at least m >= 2 imputations".to_string(),
         ));
-    }
-    if !(0.0 < alpha && alpha < 1.0) {
-        return Err(MiceError::InvalidInput(format!(
-            "alpha must be in (0, 1): {alpha}"
-        )));
     }
     let p = estimates[0].beta.len();
     if p == 0 {
@@ -172,10 +188,31 @@ pub fn pool_estimates(estimates: &[CompletedEstimate], alpha: f64) -> Result<Poo
         ));
     }
     for (j, est) in estimates.iter().enumerate() {
+        if est.names != names
+            || est.df_complete != estimates[0].df_complete
+            || est.df_complete.is_some_and(|d| !d.is_finite() || d <= 0.)
+            || est.beta.iter().chain(&est.vce).any(|v| !v.is_finite())
+        {
+            return Err(MiceError::InvalidInput(format!(
+                "imputation {j} has inconsistent labels, degrees of freedom or nonfinite inputs"
+            )));
+        }
         if est.beta.len() != p || est.vce.len() != p * p {
             return Err(MiceError::DimensionMismatch(format!(
                 "imputation {j} parameter or VCE dimension mismatch"
             )));
+        }
+        for i in 0..p {
+            if est.vce[i * p + i] < 0.
+                || (0..i).any(|h| {
+                    (est.vce[i * p + h] - est.vce[h * p + i]).abs()
+                        > 1e-10 * est.vce[i * p + h].abs().max(1.)
+                })
+            {
+                return Err(MiceError::InvalidInput(format!(
+                    "invalid covariance in imputation {j}"
+                )));
+            }
         }
     }
 
@@ -215,6 +252,33 @@ pub fn pool_estimates(estimates: &[CompletedEstimate], alpha: f64) -> Result<Poo
         total_cov[idx] = within_cov[idx] + factor * between_cov[idx];
     }
 
+    Ok(Moments {
+        beta: q_bar,
+        within: within_cov,
+        between: between_cov,
+        total: total_cov,
+    })
+}
+
+/// Pool a slice of `m >= 2` completed-data parameter estimates via Rubin (1987) + Barnard-Rubin (1999).
+pub fn pool_estimates(estimates: &[CompletedEstimate], alpha: f64) -> Result<PooledResult> {
+    if !(0.0 < alpha && alpha < 1.0) {
+        return Err(MiceError::InvalidInput(format!(
+            "alpha must be in (0, 1): {alpha}"
+        )));
+    }
+    let Moments {
+        beta: q_bar,
+        within: within_cov,
+        between: between_cov,
+        total: total_cov,
+    } = pool_moments(estimates)?;
+    let names = &estimates[0].names;
+    let p = names.len();
+    let m = estimates.len();
+    let m_f = m as f64;
+    let inv_m = 1. / m_f;
+    let factor = 1. + inv_m;
     let df_complete = estimates[0].df_complete;
     let mut params = Vec::with_capacity(p);
     let mut sum_rvi = 0.0_f64;
@@ -270,8 +334,7 @@ pub fn pool_estimates(estimates: &[CompletedEstimate], alpha: f64) -> Result<Poo
 
         let t_stat = if se > 1e-30 { q_bar[i] / se } else { 0.0 };
         let p_value = if se > 1e-30 {
-            let cdf = t_cdf(t_stat.abs(), df)?;
-            (2.0 * (1.0 - cdf)).clamp(0.0, 1.0)
+            (2.0 * t_cdf(-t_stat.abs(), df)?).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -325,12 +388,36 @@ pub fn pool_estimates(estimates: &[CompletedEstimate], alpha: f64) -> Result<Poo
 
 /// Fit an `AnalysisModel` on a single completed dataset.
 pub fn fit_completed_model(ds: &Dataset, model: &AnalysisModel) -> Result<CompletedEstimate> {
+    if let AnalysisModel::Ols {
+        outcome,
+        predictors,
+    } = model
+    {
+        if let [pred] = predictors.as_slice() {
+            let c = ds.col_index(pred)?;
+            if !matches!(
+                ds.types[c],
+                crate::ColumnType::Nominal(_) | crate::ColumnType::Ordinal(_)
+            ) {
+                if let Some(est) =
+                    simple_ols(&ds.columns[c], &ds.columns[ds.col_index(outcome)?], pred)
+                {
+                    return Ok(est);
+                }
+            }
+        }
+    }
     let rows: Vec<usize> = (0..ds.n_rows).collect();
     let n = ds.n_rows;
     match model {
         AnalysisModel::Mean { variable } => {
             let col = ds.col_index(variable)?;
             let vals = &ds.columns[col];
+            if n < 2 || vals.iter().any(|v| !v.is_finite()) {
+                return Err(MiceError::InvalidInput(
+                    "mean requires at least two complete observations".into(),
+                ));
+            }
             let mean = vals.iter().sum::<f64>() / (n as f64);
             let var = vals.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>()
                 / ((n.max(2) - 1) as f64);
@@ -341,7 +428,12 @@ pub fn fit_completed_model(ds: &Dataset, model: &AnalysisModel) -> Result<Comple
                 df_complete: Some((n - 1) as f64),
             })
         }
-        AnalysisModel::Ols {
+        AnalysisModel::RobustOls {
+            outcome,
+            predictors,
+            ..
+        }
+        | AnalysisModel::Ols {
             outcome,
             predictors,
         } => {
@@ -352,12 +444,22 @@ pub fn fit_completed_model(ds: &Dataset, model: &AnalysisModel) -> Result<Comple
                 .collect::<Result<Vec<_>>>()?;
             let (x, p) = ds.build_design_matrix(&rows, &p_cols, true);
             let fit = fit_ols(&x, &ds.columns[y_col], n, p)?;
+            if fit.kept_cols.len() != p {
+                return Err(MiceError::InvalidInput(
+                    "cannot pool aliased coefficients, remove dependent predictors".into(),
+                ));
+            }
+            let (vce, df) = if let AnalysisModel::RobustOls { covariance, .. } = model {
+                crate::covariance::compute(ds, &x, &ds.columns[y_col], &fit, covariance)?
+            } else {
+                (fit.vce, fit.df)
+            };
             let names = expanded_predictor_names(ds, &p_cols, true);
             Ok(CompletedEstimate {
                 names,
                 beta: fit.beta,
-                vce: fit.vce,
-                df_complete: Some(fit.df as f64),
+                vce,
+                df_complete: Some(df as f64),
             })
         }
         AnalysisModel::Logit {
@@ -562,7 +664,7 @@ pub fn mi_test_d1(
 
     // Optional Barnard-Rubin / Reiter (2007) small-sample adjustment if df_complete is finite
     let df2_adj = match pooled.df_complete {
-        Some(nu_com) if nu_com.is_finite() && nu_com > 0.0 && df2.is_finite() => {
+        Some(nu_com) if nu_com.is_finite() && nu_com > 0.0 => {
             let fmi1 = r1 / (1.0 + r1);
             let nu_obs = ((nu_com + 1.0) / (nu_com + 3.0)) * nu_com * (1.0 - fmi1);
             let inv_sum = 1.0 / df2 + 1.0 / nu_obs.max(1.0);
@@ -596,6 +698,7 @@ pub fn mi_test_d2(
             "D2 test requires m >= 2 imputations".to_string(),
         ));
     }
+    pool_moments(estimates)?;
     let p = estimates[0].beta.len();
     if k == 0 || contrast.len() != k * p {
         return Err(MiceError::DimensionMismatch(
@@ -711,6 +814,19 @@ pub fn mi_test_d3_nested(
     if m < 2 {
         return Err(MiceError::InvalidInput(
             "D3 nested test requires m >= 2".to_string(),
+        ));
+    }
+    if imputations.iter().any(|ds| {
+        ds.n_rows != imputations[0].n_rows
+            || ds.names != imputations[0].names
+            || ds.types != imputations[0].types
+    }) || !reduced_predictors
+        .iter()
+        .all(|v| full_predictors.contains(v))
+        || reduced_predictors.len() >= full_predictors.len()
+    {
+        return Err(MiceError::InvalidInput(
+            "D3 requires aligned datasets and strictly nested predictors".into(),
         ));
     }
     let rows: Vec<usize> = (0..imputations[0].n_rows).collect();
@@ -859,4 +975,53 @@ pub fn mi_test_d3_nested(
     }
 
     mi_test_d3_from_stats(m, k, d_l_sum / (m as f64), d_l_tilde_sum / (m as f64))
+}
+
+// Shift by a nearby observation before accumulating moments. Independent
+// lanes permit SIMD without reassociating reductions under fast-math.
+// Defer ill-conditioned, nearly perfect and nonfinite fits to pivoted QR.
+fn simple_ols(x: &[f64], y: &[f64], name: &str) -> Option<CompletedEstimate> {
+    if x.len() < 3 {
+        return None;
+    }
+    let n = x.len() as f64;
+    let mut sums = [[0_f64; 8]; 5];
+    for (xs, ys) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0) {
+        for i in 0..8 {
+            let a = xs[i] - x[0];
+            let b = ys[i] - y[0];
+            sums[0][i] += a;
+            sums[1][i] += b;
+            sums[2][i] += a * a;
+            sums[3][i] += a * b;
+            sums[4][i] += b * b;
+        }
+    }
+    let [mut sx, mut sy, mut xx, mut xy, mut yy] = sums.map(|s| s.iter().sum::<f64>());
+    for i in x.len() / 8 * 8..x.len() {
+        let a = x[i] - x[0];
+        let b = y[i] - y[0];
+        sx += a;
+        sy += b;
+        xx += a * a;
+        xy += a * b;
+        yy += b * b;
+    }
+    let mx = x[0] + sx / n;
+    let my = y[0] + sy / n;
+    let sxx = xx - sx * sx / n;
+    let sxy = xy - sx * sy / n;
+    let slope = sxy / sxx;
+    let rss = yy - sy * sy / n - slope * sxy;
+    if !rss.is_finite() || sxx <= 1e-8 * xx || sxx <= 1e-20 * n * mx * mx || rss <= 1e-8 * yy {
+        return None;
+    }
+    let scale = rss / (n - 2.);
+    let v = scale / sxx;
+    Some(CompletedEstimate {
+        names: vec!["_cons".into(), name.into()],
+        beta: vec![my - slope * mx, slope],
+        vce: vec![scale / n + mx * mx * v, -mx * v, -mx * v, v],
+        df_complete: Some(n - 2.),
+    })
 }

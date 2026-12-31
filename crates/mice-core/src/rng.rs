@@ -232,7 +232,13 @@ impl Rng {
 
     /// Sample from truncated normal `TN(mean, sd, lower, upper)` using inverse CDF or Robert (1995) exponential rejection.
     pub fn truncated_normal(&mut self, mean: f64, sd: f64, lower: f64, upper: f64) -> Result<f64> {
-        if sd <= 0.0 || lower >= upper {
+        if !sd.is_finite()
+            || !mean.is_finite()
+            || lower.is_nan()
+            || upper.is_nan()
+            || sd <= 0.0
+            || lower >= upper
+        {
             return Err(MiceError::InvalidInput(format!(
                 "invalid truncated normal bounds: sd={sd}, lower={lower}, upper={upper}"
             )));
@@ -264,12 +270,15 @@ impl Rng {
             return normal_ppf(u_clamped);
         }
         // Robert (1995) rejection sampling for extreme tails
-        if b.is_infinite() && b > 0.0 {
-            let alpha = 0.5 * (a + (a * a + 4.0).sqrt());
+        if b < 0. {
+            return Ok(-self.std_truncated_normal(-b, -a)?);
+        }
+        if a > 0. && (b - a) * a > 1. {
+            let alpha = 0.5 * a + 0.5 * a.hypot(2.);
             loop {
                 let z = a - self.uniform_open01().ln() / alpha;
                 let rho = (-0.5 * (z - alpha) * (z - alpha)).exp();
-                if self.uniform_open01() <= rho {
+                if z <= b && self.uniform_open01() <= rho {
                     return Ok(z);
                 }
             }
@@ -293,7 +302,9 @@ impl Rng {
                 return Ok(z);
             }
         }
-        Ok(0.5 * (a + b))
+        Err(MiceError::NumericalError(
+            "truncated normal rejection limit".into(),
+        ))
     }
 
     /// Sample multivariate normal `N(mean, L * L^T)` given lower Cholesky factor `chol` (`p x p` row-major).

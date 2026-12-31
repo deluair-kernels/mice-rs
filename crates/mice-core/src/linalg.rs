@@ -195,40 +195,94 @@ pub fn symmetric_inverse_with_ridge(a: &[f64], p: usize) -> Result<Vec<f64>> {
     cholesky_inverse_from_factor(&l, p)
 }
 
-/// Identify linearly independent columns of `n x p` row-major design matrix `x`
-/// via modified Gram-Schmidt QR with tolerance check. Returns kept column indices.
-/// Column 0 (intercept when present) is always tested first.
+/// Rank-revealing QR, returning independent columns in original order.
 pub fn independent_columns(x: &[f64], n: usize, p: usize, tol: f64) -> Result<Vec<usize>> {
-    if x.len() != n * p {
-        return Err(MiceError::DimensionMismatch(
-            "independent_columns dimension mismatch".to_string(),
+    let mut kept = pivot_qr(x, n, p, tol, &mut [])?.0;
+    kept.sort_unstable();
+    Ok(kept)
+}
+
+// Normalize before pivoting so units do not determine rank. Store columns
+// contiguously, apply the same reflectors to y, then undo scaling on R.
+pub(crate) fn pivot_qr(
+    x: &[f64],
+    n: usize,
+    p: usize,
+    tol: f64,
+    y: &mut [f64],
+) -> Result<(Vec<usize>, Vec<Vec<f64>>)> {
+    if n.checked_mul(p) != Some(x.len())
+        || n == 0
+        || !tol.is_finite()
+        || tol <= 0.
+        || x.iter().chain(y.iter()).any(|v| !v.is_finite())
+    {
+        return Err(MiceError::InvalidInput(
+            "QR requires finite, conformable inputs".into(),
         ));
     }
-    let mut kept = Vec::with_capacity(p);
-    let mut q_cols: Vec<Vec<f64>> = Vec::with_capacity(p);
-    for j in 0..p {
-        let mut v: Vec<f64> = (0..n).map(|i| x[i * p + j]).collect();
-        let orig_norm_sq: f64 = v.iter().map(|val| val * val).sum();
-        if orig_norm_sq <= tol * tol {
-            continue;
+    let mut cols: Vec<Vec<f64>> = (0..p)
+        .map(|j| x.chunks_exact(p).map(|r| r[j]).collect())
+        .collect();
+    let mut order: Vec<_> = (0..p).collect();
+    let mut scales = Vec::with_capacity(p);
+    for col in &mut cols {
+        let max = col.iter().fold(0_f64, |a, v| a.max(v.abs()));
+        let scale = if max == 0. {
+            1.
+        } else {
+            max * col.iter().map(|v| (v / max).powi(2)).sum::<f64>().sqrt()
+        };
+        for v in col {
+            *v /= scale;
         }
-        for q in &q_cols {
-            let dot: f64 = v.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
-            for (vi, &qi) in v.iter_mut().zip(q.iter()) {
-                *vi -= dot * qi;
+        scales.push(scale);
+    }
+    let mut rank = 0;
+    for i in 0..p.min(n) {
+        let mut pivot = i;
+        let mut best = 0.;
+        for (j, col) in cols.iter().enumerate().skip(i) {
+            let norm2 = col[i..].iter().map(|v| v * v).sum::<f64>();
+            if norm2 > best * (1. + 1e-12) {
+                pivot = j;
+                best = norm2;
             }
         }
-        let rem_norm_sq: f64 = v.iter().map(|val| val * val).sum();
-        if rem_norm_sq > tol * tol * orig_norm_sq {
-            let inv_norm = 1.0 / rem_norm_sq.sqrt();
-            for vi in &mut v {
-                *vi *= inv_norm;
+        if best <= tol * tol {
+            break;
+        }
+        cols.swap(i, pivot);
+        order.swap(i, pivot);
+        let (left, right) = cols.split_at_mut(i + 1);
+        let u = &mut left[i][i..];
+        let diag = -best.sqrt().copysign(u[0]);
+        u[0] -= diag;
+        let factor = -1. / (diag * u[0]);
+        let apply = |v: &mut [f64]| {
+            let dot = u.iter().zip(v.iter()).map(|(a, b)| a * b).sum::<f64>() * factor;
+            for (b, a) in v.iter_mut().zip(u.iter()) {
+                *b -= dot * a;
             }
-            q_cols.push(v);
-            kept.push(j);
+        };
+        for col in right {
+            apply(&mut col[i..]);
+        }
+        if !y.is_empty() {
+            apply(&mut y[i..]);
+        }
+        u[0] = diag;
+        rank += 1;
+    }
+    cols.truncate(rank);
+    order.truncate(rank);
+    for (j, col) in cols.iter_mut().enumerate() {
+        col.truncate(j + 1);
+        for v in col {
+            *v *= scales[order[j]];
         }
     }
-    Ok(kept)
+    Ok((order, cols))
 }
 
 /// Compute `X^T * X` for `n x p` row-major `x`.

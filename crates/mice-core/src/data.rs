@@ -64,6 +64,96 @@ pub struct MissingnessSummary {
 }
 
 impl Dataset {
+    /// Select numeric columns from a comma-delimited table with a header.
+    /// Supports quoted numeric fields, CRLF, blank cells and Stata missing codes.
+    pub fn from_csv(text: &str, names: Vec<String>, types: Vec<ColumnType>) -> Result<Self> {
+        fn fields<'a>(line: &'a str, row: &mut Vec<&'a str>) -> Result<()> {
+            row.clear();
+            if !line.as_bytes().contains(&b'"') {
+                row.extend(line.split(','));
+                return Ok(());
+            }
+            let mut start = 0;
+            let mut quoted = false;
+            for (i, b) in line.bytes().enumerate() {
+                if b == b'"' {
+                    quoted = !quoted;
+                }
+                if b == b',' && !quoted {
+                    row.push(line[start..i].trim().trim_matches('"'));
+                    start = i + 1;
+                }
+            }
+            if quoted {
+                return Err(MiceError::InvalidInput("unterminated CSV quote".into()));
+            }
+            row.push(line[start..].trim().trim_matches('"'));
+            Ok(())
+        }
+        let mut lines = text.trim_start_matches('\u{feff}').lines();
+        let mut header = Vec::new();
+        fields(lines.next().unwrap_or_default(), &mut header)?;
+        let mut index = HashMap::new();
+        for (i, &name) in header.iter().enumerate() {
+            let name = name.trim();
+            if name.is_empty() || index.insert(name, i).is_some() {
+                return Err(MiceError::InvalidInput(format!(
+                    "empty or duplicate CSV header '{name}'"
+                )));
+            }
+        }
+        let indices = names
+            .iter()
+            .map(|s| {
+                index
+                    .get(s.as_str())
+                    .copied()
+                    .ok_or_else(|| MiceError::InvalidInput(format!("missing CSV column '{s}'")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut cols = vec![Vec::new(); names.len()];
+        let mut row = Vec::with_capacity(header.len());
+        for (r, line) in lines.enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            fields(line, &mut row)?;
+            if row.len() != header.len() {
+                return Err(MiceError::DimensionMismatch(format!(
+                    "CSV row {} has {} fields, expected {}",
+                    r + 2,
+                    row.len(),
+                    header.len()
+                )));
+            }
+            for (j, &i) in indices.iter().enumerate() {
+                let v = row[i].trim();
+                let missing = matches!(v, "" | "." | "?")
+                    || ["na", "n/a", "nan", "null"]
+                        .iter()
+                        .any(|s| v.eq_ignore_ascii_case(s))
+                    || (v.len() == 2 && v.starts_with('.') && v.as_bytes()[1].is_ascii_lowercase());
+                cols[j].push(if missing {
+                    None
+                } else {
+                    Some(
+                        v.parse::<f64>()
+                            .ok()
+                            .filter(|x| x.is_finite())
+                            .ok_or_else(|| {
+                                MiceError::InvalidInput(format!(
+                                    "invalid number at CSV row {}, column '{}'",
+                                    r + 2,
+                                    names[j]
+                                ))
+                            })?,
+                    )
+                });
+            }
+        }
+        Self::from_columns(names, types, cols)
+    }
+
     /// Build a `Dataset` from column names, types, and column-major `Option<f64>` vectors.
     pub fn from_columns(
         names: Vec<String>,
@@ -234,6 +324,8 @@ impl Dataset {
                         for &r in rows {
                             dummy.push(if (col_data[r] - lvl).abs() <= 1e-9 {
                                 1.0
+                            } else if !col_data[r].is_finite() {
+                                f64::NAN
                             } else {
                                 0.0
                             });

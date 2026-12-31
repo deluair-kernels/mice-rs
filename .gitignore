@@ -5,3 +5,12 @@ __pycache__/
 .venv/
 .pytest_cache/
 *.tmp
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
+*.DONE
+*.log
+*.dta

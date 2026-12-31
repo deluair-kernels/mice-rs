@@ -126,8 +126,7 @@ fn test_kdtree_exact_knn_and_pmm_types() {
         )
         .expect("pmm chained");
         for imp in &res.imputations {
-            for r in 0..n {
-                let v = imp.columns[1][r];
+            for &v in &imp.columns[1] {
                 assert!(
                     obs_vals.iter().any(|&ov| (ov - v).abs() < 1e-12),
                     "PMM imputed value {v} not in observed donor pool"

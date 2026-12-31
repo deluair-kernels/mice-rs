@@ -131,6 +131,7 @@ struct BoundPassive {
 
 #[derive(Debug, Clone)]
 struct BoundTarget {
+    fixed: Option<crate::models::FixedPmm>,
     name: String,
     col_idx: usize,
     method: ImputeMethod,
@@ -291,6 +292,7 @@ pub fn impute_chained(dataset: &Dataset, config: &ChainedConfig) -> Result<Chain
         };
 
         bound_targets.push(BoundTarget {
+            fixed: None,
             name: spec.target.clone(),
             col_idx,
             method: spec.method.clone(),
@@ -300,6 +302,47 @@ pub fn impute_chained(dataset: &Dataset, config: &ChainedConfig) -> Result<Chain
         });
     }
 
+    for t in &bound_targets {
+        if matches!(t.method, ImputeMethod::Pmm { k_donors: 0, .. }) {
+            return Err(MiceError::InvalidInput(
+                "PMM requires at least one donor".into(),
+            ));
+        }
+        for &c in &t.pred_cols {
+            if !seen_targets.contains(&c)
+                && !passive_col_indices.contains(&c)
+                && template.missing[c].contains(&true)
+            {
+                return Err(MiceError::InvalidInput(format!(
+                    "incomplete predictor '{}' must be imputed or excluded",
+                    template.names[c]
+                )));
+            }
+        }
+    }
+    for t in &mut bound_targets {
+        if let ImputeMethod::Pmm {
+            k_donors,
+            match_type: PmmMatchType::Type1,
+            use_kdtree: false,
+        } = t.method
+        {
+            if !t.mis_rows.is_empty()
+                && t.pred_cols
+                    .iter()
+                    .all(|c| !seen_targets.contains(c) && !passive_col_indices.contains(c))
+            {
+                let (x, p) = template.build_design_matrix(&t.obs_rows, &t.pred_cols, true);
+                let (xm, _) = template.build_design_matrix(&t.mis_rows, &t.pred_cols, true);
+                let y: Vec<_> = t
+                    .obs_rows
+                    .iter()
+                    .map(|&r| template.columns[t.col_idx][r])
+                    .collect();
+                t.fixed = Some(crate::models::FixedPmm::new(&x, &y, &xm, p, k_donors)?);
+            }
+        }
+    }
     if config.sort_by_missingness {
         bound_targets.sort_by_key(|t| t.mis_rows.len());
     }
@@ -398,25 +441,6 @@ fn run_single_chain(
             ds.columns[t.col_idx][r] = ds.columns[t.col_idx][t.obs_rows[pick]];
         }
     }
-    // Initialize any remaining missing non-target predictor columns with observed random draws
-    for c in 0..ds.n_cols {
-        if passives.iter().any(|p| p.col_idx == c) || targets.iter().any(|t| t.col_idx == c) {
-            continue;
-        }
-        let (obs, mis) = ds.observed_and_missing_rows(c);
-        if !mis.is_empty() {
-            if obs.is_empty() {
-                return Err(MiceError::InvalidInput(format!(
-                    "predictor column '{}' has zero observed values",
-                    ds.names[c]
-                )));
-            }
-            for &r in &mis {
-                let pick = rng.uniform_index(obs.len());
-                ds.columns[c][r] = ds.columns[c][obs[pick]];
-            }
-        }
-    }
     evaluate_passives(&mut ds, passives)?;
 
     let n_targets = targets.len();
@@ -431,63 +455,75 @@ fn run_single_chain(
                 trace_sds[t_idx].push(0.0);
                 continue;
             }
-            let include_intercept = !matches!(t.method, ImputeMethod::Ologit);
-            let (x_obs, p) = ds.build_design_matrix(&t.obs_rows, &t.pred_cols, include_intercept);
-            let (x_mis, _) = ds.build_design_matrix(&t.mis_rows, &t.pred_cols, include_intercept);
-            let y_obs: Vec<f64> = t
-                .obs_rows
-                .iter()
-                .map(|&r| ds.columns[t.col_idx][r])
-                .collect();
-            let n_obs = t.obs_rows.len();
             let n_mis = t.mis_rows.len();
+            let draws = if let Some(fixed) = &t.fixed {
+                fixed.draw(&mut rng)?
+            } else {
+                let include_intercept = !matches!(t.method, ImputeMethod::Ologit);
+                let (x_obs, p) =
+                    ds.build_design_matrix(&t.obs_rows, &t.pred_cols, include_intercept);
+                let (x_mis, _) =
+                    ds.build_design_matrix(&t.mis_rows, &t.pred_cols, include_intercept);
+                let y_obs: Vec<f64> = t
+                    .obs_rows
+                    .iter()
+                    .map(|&r| ds.columns[t.col_idx][r])
+                    .collect();
+                let n_obs = t.obs_rows.len();
 
-            let lvls_opt = match &ds.types[t.col_idx] {
-                ColumnType::Nominal(lvls) | ColumnType::Ordinal(lvls) if lvls.len() >= 2 => {
-                    Some(lvls.as_slice())
-                }
-                _ => None,
-            };
+                let lvls_opt = match &ds.types[t.col_idx] {
+                    ColumnType::Nominal(lvls) | ColumnType::Ordinal(lvls) if lvls.len() >= 2 => {
+                        Some(lvls.as_slice())
+                    }
+                    _ => None,
+                };
 
-            let draws = match &t.method {
-                ImputeMethod::Pmm {
-                    k_donors,
-                    match_type,
-                    use_kdtree,
-                } => impute_pmm(
-                    &x_obs,
-                    &y_obs,
-                    n_obs,
-                    &x_mis,
-                    n_mis,
-                    p,
-                    *k_donors,
-                    *match_type,
-                    *use_kdtree,
-                    &mut rng,
-                )?,
-                ImputeMethod::Regress => {
-                    impute_regress(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, &mut rng)?
+                match &t.method {
+                    ImputeMethod::Pmm {
+                        k_donors,
+                        match_type,
+                        use_kdtree,
+                    } => impute_pmm(
+                        &x_obs,
+                        &y_obs,
+                        n_obs,
+                        &x_mis,
+                        n_mis,
+                        p,
+                        *k_donors,
+                        *match_type,
+                        *use_kdtree,
+                        &mut rng,
+                    )?,
+                    ImputeMethod::Regress => {
+                        impute_regress(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, &mut rng)?
+                    }
+                    ImputeMethod::Logit => {
+                        impute_logit(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, &mut rng)?
+                    }
+                    ImputeMethod::Ologit => {
+                        impute_ologit(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, lvls_opt, &mut rng)?
+                    }
+                    ImputeMethod::Mlogit => {
+                        impute_mlogit(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, lvls_opt, &mut rng)?
+                    }
+                    ImputeMethod::Poisson => {
+                        impute_poisson(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, &mut rng)?
+                    }
+                    ImputeMethod::Truncreg { lower, upper } => impute_truncreg(
+                        &x_obs, &y_obs, n_obs, &x_mis, n_mis, p, *lower, *upper, &mut rng,
+                    )?,
                 }
-                ImputeMethod::Logit => {
-                    impute_logit(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, &mut rng)?
-                }
-                ImputeMethod::Ologit => {
-                    impute_ologit(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, lvls_opt, &mut rng)?
-                }
-                ImputeMethod::Mlogit => {
-                    impute_mlogit(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, lvls_opt, &mut rng)?
-                }
-                ImputeMethod::Poisson => {
-                    impute_poisson(&x_obs, &y_obs, n_obs, &x_mis, n_mis, p, &mut rng)?
-                }
-                ImputeMethod::Truncreg { lower, upper } => impute_truncreg(
-                    &x_obs, &y_obs, n_obs, &x_mis, n_mis, p, *lower, *upper, &mut rng,
-                )?,
             };
 
             let mut sum = 0.0_f64;
             for (&r, &val) in t.mis_rows.iter().zip(draws.iter()) {
+                if !val.is_finite() {
+                    return Err(MiceError::NumericalError(format!(
+                        "nonfinite draw for {}",
+                        t.name
+                    )));
+                }
                 ds.columns[t.col_idx][r] = val;
                 sum += val;
             }
@@ -505,9 +541,5 @@ fn run_single_chain(
         }
     }
 
-    // Clear original missing flags? No, wait: keep `ds.missing` as original missingness mask?
-    // Or wait: imputed dataset has filled values in `ds.columns`, while `ds.missing` preserves
-    // which entries were originally missing (very useful for diagnostics and Stata `_mi_miss`).
-    // Let's keep `ds.missing` recording original missingness, while `ds.columns` has all finite completed values!
     Ok((ds, trace_means, trace_sds))
 }

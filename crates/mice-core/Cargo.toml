@@ -2,6 +2,9 @@
 name = "mice-core"
 version.workspace = true
 edition.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Pure std-Rust engine for FCS/MICE chained imputation, Schafer MVN MCMC data augmentation, and Rubin/Barnard-Rubin pooling"

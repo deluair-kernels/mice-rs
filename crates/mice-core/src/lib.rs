@@ -15,6 +15,7 @@
 #![warn(missing_docs)]
 
 pub mod chained;
+pub mod covariance;
 pub mod data;
 pub mod dist;
 pub mod error;
@@ -30,6 +31,7 @@ pub use chained::{
     gelman_rubin_rhat, impute_chained, ChainedConfig, ChainedResult, ImputeMethod, ImputeVarSpec,
     PassiveVarSpec, VariableTrace,
 };
+pub use covariance::Covariance;
 pub use data::{ColumnType, Dataset, MissingPattern, MissingnessSummary};
 pub use error::{MiceError, Result};
 pub use estimate::{

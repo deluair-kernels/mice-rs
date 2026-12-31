@@ -3,11 +3,11 @@
 use crate::dist::{log_normal_interval_prob, normal_pdf};
 use crate::error::{MiceError, Result};
 use crate::linalg::{
-    cholesky_inverse_from_factor, cholesky_solve_from_factor, cholesky_with_jitter,
-    independent_columns, mat_vec, symmetric_inverse_with_ridge, xt_w_x, xt_x, xt_y,
+    cholesky_solve_from_factor, cholesky_with_jitter, independent_columns, mat_vec,
+    symmetric_inverse_with_ridge, xt_w_x,
 };
 use crate::rng::Rng;
-use std::cmp::Ordering;
+
 use std::f64::consts::PI;
 
 /// Predictive Mean Matching donor-matching convention.
@@ -201,34 +201,48 @@ pub fn fit_ols(x: &[f64], y: &[f64], n: usize, p: usize) -> Result<OlsFit> {
             "fit_ols dimension mismatch".to_string(),
         ));
     }
-    if n == 0 {
+    let mut qty = y.to_vec();
+    let (kept, r) = crate::linalg::pivot_qr(x, n, p, 1e-10, &mut qty)?;
+    let k = kept.len();
+    if k == 0 || k >= n {
         return Err(MiceError::InvalidInput(
-            "fit_ols requires at least 1 observation".to_string(),
+            "OLS needs positive rank and residual degrees of freedom".into(),
         ));
     }
-    let mut kept = independent_columns(x, n, p, 1e-10)?;
-    if kept.is_empty() && p > 0 {
-        kept.push(0);
+    let mut beta_kept = qty[..k].to_vec();
+    let mut inverse = vec![0.; k * k];
+    for i in (0..k).rev() {
+        inverse[i * k + i] = 1.;
+        for j in i + 1..k {
+            beta_kept[i] -= r[j][i] * beta_kept[j];
+            for h in j..k {
+                inverse[i * k + h] -= r[j][i] * inverse[j * k + h];
+            }
+        }
+        beta_kept[i] /= r[i][i];
+        for h in i..k {
+            inverse[i * k + h] /= r[i][i];
+        }
     }
-    if kept.len() >= n {
-        kept.truncate(n.saturating_sub(1).max(1));
+    let mut xtx_inv_kept = vec![0.; k * k];
+    for i in 0..k {
+        for j in 0..k {
+            xtx_inv_kept[i * k + j] = (i.max(j)..k)
+                .map(|h| inverse[i * k + h] * inverse[j * k + h])
+                .sum();
+        }
     }
-    let k = kept.len();
-    let x_k = extract_kept_matrix(x, n, p, &kept);
-    let xtx = xt_x(&x_k, n, k);
-    let xty = xt_y(&x_k, y, n, k);
-    let chol = cholesky_with_jitter(&xtx, k)?;
-    let beta_kept = cholesky_solve_from_factor(&chol, k, &xty)?;
-    let xtx_inv_kept = cholesky_inverse_from_factor(&chol, k)?;
-
-    let yhat = mat_vec(&x_k, n, k, &beta_kept);
-    let mut rss = 0.0_f64;
-    for i in 0..n {
-        let r = y[i] - yhat[i];
-        rss += r * r;
+    let rss = qty[k..].iter().map(|e| e * e).sum::<f64>();
+    if !rss.is_finite()
+        || beta_kept
+            .iter()
+            .chain(&xtx_inv_kept)
+            .any(|v| !v.is_finite())
+    {
+        return Err(MiceError::NumericalError("OLS overflow".into()));
     }
-    let df = n.saturating_sub(k).max(1);
-    let sigma2 = (rss / (df as f64)).max(1e-12);
+    let df = n - k;
+    let sigma2 = rss / df as f64;
 
     let mut beta = vec![0.0_f64; p];
     let mut vce = vec![0.0_f64; p * p];
@@ -251,6 +265,13 @@ pub fn fit_ols(x: &[f64], y: &[f64], n: usize, p: usize) -> Result<OlsFit> {
     })
 }
 
+fn validate_design(x_mis: &[f64], n_mis: usize, p: usize) -> Result<()> {
+    if n_mis.checked_mul(p) != Some(x_mis.len()) || x_mis.iter().any(|v| !v.is_finite()) {
+        return Err(MiceError::InvalidInput("invalid missing-row design".into()));
+    }
+    Ok(())
+}
+
 /// Sample missing values using Bayesian Linear Regression (`regress`).
 pub fn impute_regress(
     x_obs: &[f64],
@@ -261,6 +282,7 @@ pub fn impute_regress(
     p: usize,
     rng: &mut Rng,
 ) -> Result<Vec<f64>> {
+    validate_design(x_mis, n_mis, p)?;
     if n_mis == 0 {
         return Ok(Vec::new());
     }
@@ -296,6 +318,7 @@ pub fn impute_pmm(
     use_kdtree: bool,
     rng: &mut Rng,
 ) -> Result<Vec<f64>> {
+    validate_design(x_mis, n_mis, p)?;
     if n_mis == 0 {
         return Ok(Vec::new());
     }
@@ -322,12 +345,19 @@ pub fn impute_pmm(
 
     let yhat_obs = mat_vec(&x_obs_k, n_obs, k, &beta_obs);
     let yhat_mis = mat_vec(&x_mis_k, n_mis, k, &beta_mis);
-    let pool_k = k_donors.max(1).min(n_obs);
+    if k_donors == 0 {
+        return Err(MiceError::InvalidInput(
+            "PMM needs positive donor count".into(),
+        ));
+    }
+    if yhat_obs.iter().chain(&yhat_mis).any(|v| !v.is_finite()) {
+        return Err(MiceError::NumericalError("invalid PMM score".into()));
+    }
+    let pool_k = k_donors.min(n_obs);
 
     if use_kdtree {
         let mut points: Vec<(Vec<f64>, f64)> = Vec::with_capacity(n_obs);
         for i in 0..n_obs {
-            // Tiny deterministic jitter only if needed? No, exact coordinates; ties handled via rng.
             points.push((vec![yhat_obs[i]], y_obs[i]));
         }
         let tree = KdTree::build(points)?;
@@ -340,45 +370,88 @@ pub fn impute_pmm(
         return Ok(out);
     }
 
-    // Fast sorted binary-search donor pool for 1D yhat matching with unbiased tie handling
-    let mut donors: Vec<(f64, f64, f64)> = Vec::with_capacity(n_obs);
-    for i in 0..n_obs {
-        donors.push((yhat_obs[i], rng.uniform_open01(), y_obs[i]));
-    }
-    donors.sort_by(|a, b| match a.0.total_cmp(&b.0) {
-        Ordering::Equal => a.1.total_cmp(&b.1),
-        ord => ord,
-    });
+    let donors = sorted_donors(yhat_obs, y_obs);
+    Ok(match_donors(&donors, &yhat_mis, pool_k, rng))
+}
 
-    let mut out = Vec::with_capacity(n_mis);
-    for &qm in &yhat_mis {
-        let pos = donors.partition_point(|d| d.0 < qm);
-        let mut left = pos;
-        let mut right = pos;
-        let mut picked_indices = Vec::with_capacity(pool_k);
-        while picked_indices.len() < pool_k && (left > 0 || right < n_obs) {
-            let take_left = match (left > 0, right < n_obs) {
-                (true, true) => {
-                    let dl = (qm - donors[left - 1].0).abs();
-                    let dr = (donors[right].0 - qm).abs();
-                    dl <= dr
-                }
-                (true, false) => true,
-                (false, true) => false,
-                (false, false) => break,
-            };
-            if take_left {
+fn sorted_donors(scores: Vec<f64>, y: &[f64]) -> Vec<(f64, f64)> {
+    let mut donors: Vec<_> = scores.into_iter().zip(y.iter().copied()).collect();
+    donors.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    donors
+}
+
+// Sample a rank first. If its distance straddles k, include every tied
+// observation in the randomization, even for intercept-only regressions.
+fn match_donors(donors: &[(f64, f64)], queries: &[f64], k: usize, rng: &mut Rng) -> Vec<f64> {
+    let mut out = Vec::with_capacity(queries.len());
+    for &q in queries {
+        let pos = donors.partition_point(|d| d.0 < q);
+        let (mut left, mut right) = (pos, pos);
+        let mut distance = 0.;
+        for _ in 0..=rng.uniform_index(k) {
+            if right == donors.len() || (left > 0 && q - donors[left - 1].0 <= donors[right].0 - q)
+            {
                 left -= 1;
-                picked_indices.push(left);
+                distance = q - donors[left].0;
             } else {
-                picked_indices.push(right);
+                distance = donors[right].0 - q;
                 right += 1;
             }
         }
-        let pick = rng.uniform_index(picked_indices.len());
-        out.push(donors[picked_indices[pick]].2);
+        let a = donors[..pos].partition_point(|d| q - d.0 > distance);
+        let b = donors[..pos].partition_point(|d| q - d.0 >= distance);
+        let c = donors[pos..].partition_point(|d| d.0 - q < distance) + pos;
+        let d = donors[pos..].partition_point(|d| d.0 - q <= distance) + pos;
+        let idx = rng.uniform_index((b - a) + (d - c));
+        out.push(
+            donors[if idx < b - a {
+                a + idx
+            } else {
+                c + (idx - (b - a))
+            }]
+            .1,
+        );
     }
-    Ok(out)
+    out
+}
+
+/// Shared fixed-design type-1 PMM sufficient statistics.
+#[derive(Debug, Clone)]
+pub(crate) struct FixedPmm {
+    fit: OlsFit,
+    chol: Vec<f64>,
+    donors: Vec<(f64, f64)>,
+    missing: Vec<f64>,
+    k: usize,
+}
+impl FixedPmm {
+    pub(crate) fn new(x: &[f64], y: &[f64], xm: &[f64], p: usize, k: usize) -> Result<Self> {
+        let fit = fit_ols(x, y, y.len(), p)?;
+        let rank = fit.kept_cols.len();
+        let chol = cholesky_with_jitter(&fit.xtx_inv_kept, rank)?;
+        let donors = sorted_donors(mat_vec(x, y.len(), p, &fit.beta), y);
+        let missing = extract_kept_matrix(xm, xm.len() / p, p, &fit.kept_cols);
+        Ok(Self {
+            fit,
+            chol,
+            donors,
+            missing,
+            k: k.min(y.len()),
+        })
+    }
+    pub(crate) fn draw(&self, rng: &mut Rng) -> Result<Vec<f64>> {
+        let sd = rng
+            .inv_chi_square(self.fit.df as f64, self.fit.sigma2)?
+            .sqrt();
+        let l: Vec<_> = self.chol.iter().map(|v| v * sd).collect();
+        let beta = rng.mvn_from_chol(&self.fit.beta_kept, &l)?;
+        let p = beta.len();
+        let scores = mat_vec(&self.missing, self.missing.len() / p, p, &beta);
+        if scores.iter().any(|v| !v.is_finite()) {
+            return Err(MiceError::NumericalError("PMM score overflow".into()));
+        }
+        Ok(match_donors(&self.donors, &scores, self.k, rng))
+    }
 }
 
 #[inline]
@@ -399,6 +472,9 @@ pub fn fit_logit(x: &[f64], y: &[f64], n: usize, p: usize) -> Result<GlmFit> {
             "fit_logit dimension mismatch".to_string(),
         ));
     }
+    if y.iter().any(|v| *v != 0. && *v != 1.) {
+        return Err(MiceError::InvalidInput("invalid logit outcome".into()));
+    }
     let mut kept = independent_columns(x, n, p, 1e-10)?;
     if kept.is_empty() && p > 0 {
         kept.push(0);
@@ -406,7 +482,7 @@ pub fn fit_logit(x: &[f64], y: &[f64], n: usize, p: usize) -> Result<GlmFit> {
     let k = kept.len();
     let x_k = extract_kept_matrix(x, n, p, &kept);
     let mut beta_k = vec![0.0_f64; k];
-    // Mild ridge keeps separation bounded while changing non-separated MLE by < 1e-9.
+    // Penalization keeps coefficients bounded under separation.
     let ridge = 1e-7_f64;
 
     let eval_ll = |b: &[f64]| -> f64 {
@@ -526,6 +602,7 @@ pub fn impute_logit(
     p: usize,
     rng: &mut Rng,
 ) -> Result<Vec<f64>> {
+    validate_design(x_mis, n_mis, p)?;
     if n_mis == 0 {
         return Ok(Vec::new());
     }
@@ -561,6 +638,9 @@ pub fn fit_poisson(
         return Err(MiceError::DimensionMismatch(
             "fit_poisson dimension mismatch".to_string(),
         ));
+    }
+    if y.iter().any(|v| *v < 0. || v.fract() != 0.) {
+        return Err(MiceError::InvalidInput("invalid poisson outcome".into()));
     }
     let mut kept = independent_columns(x, n, p, 1e-10)?;
     if kept.is_empty() && p > 0 {
@@ -699,6 +779,7 @@ pub fn impute_poisson(
     p: usize,
     rng: &mut Rng,
 ) -> Result<Vec<f64>> {
+    validate_design(x_mis, n_mis, p)?;
     if n_mis == 0 {
         return Ok(Vec::new());
     }
@@ -892,6 +973,14 @@ pub fn fit_ologit(
             "ologit requires at least 2 distinct outcome levels".to_string(),
         ));
     }
+    if levels.iter().any(|v| !v.is_finite())
+        || levels.windows(2).any(|w| w[0] >= w[1])
+        || y.iter().any(|v| !levels.contains(v))
+    {
+        return Err(MiceError::InvalidInput(
+            "invalid categorical levels or outcome".into(),
+        ));
+    }
     let y_idx: Vec<usize> = y.iter().map(|&v| level_index(&levels, v)).collect();
 
     let kept = if p > 0 {
@@ -1061,6 +1150,7 @@ pub fn impute_ologit(
     levels_opt: Option<&[f64]>,
     rng: &mut Rng,
 ) -> Result<Vec<f64>> {
+    validate_design(x_mis, n_mis, p)?;
     if n_mis == 0 {
         return Ok(Vec::new());
     }
@@ -1131,6 +1221,14 @@ pub fn fit_mlogit(
         ));
     }
     let c_eqs = num_cats - 1;
+    if levels.iter().any(|v| !v.is_finite())
+        || levels.windows(2).any(|w| w[0] >= w[1])
+        || y.iter().any(|v| !levels.contains(v))
+    {
+        return Err(MiceError::InvalidInput(
+            "invalid categorical levels or outcome".into(),
+        ));
+    }
     let y_idx: Vec<usize> = y.iter().map(|&v| level_index(&levels, v)).collect();
 
     let mut kept = independent_columns(x, n, p, 1e-10)?;
@@ -1350,6 +1448,7 @@ pub fn impute_mlogit(
     levels_opt: Option<&[f64]>,
     rng: &mut Rng,
 ) -> Result<Vec<f64>> {
+    validate_design(x_mis, n_mis, p)?;
     if n_mis == 0 {
         return Ok(Vec::new());
     }
@@ -1410,7 +1509,11 @@ pub fn fit_truncreg(
             "fit_truncreg dimension mismatch".to_string(),
         ));
     }
-    if lower >= upper {
+    if lower.is_nan()
+        || upper.is_nan()
+        || lower >= upper
+        || y.iter().any(|v| *v < lower || *v > upper)
+    {
         return Err(MiceError::InvalidInput(format!(
             "truncreg bounds invalid: lower={lower}, upper={upper}"
         )));
@@ -1512,6 +1615,7 @@ pub fn impute_truncreg(
     upper: f64,
     rng: &mut Rng,
 ) -> Result<Vec<f64>> {
+    validate_design(x_mis, n_mis, p)?;
     if n_mis == 0 {
         return Ok(Vec::new());
     }

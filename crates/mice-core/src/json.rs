@@ -85,7 +85,14 @@ impl JsonValue {
     /// Extract as `usize`.
     pub fn as_usize(&self) -> Result<usize> {
         match self {
-            JsonValue::Number(v) if *v >= 0.0 && v.is_finite() => Ok(*v as usize),
+            JsonValue::Number(v)
+                if *v >= 0.0
+                    && *v < usize::MAX as f64
+                    && *v < 9007199254740992.
+                    && v.fract() == 0. =>
+            {
+                Ok(*v as usize)
+            }
             _ => Err(MiceError::ParseError(
                 "expected non-negative integer JSON number".to_string(),
             )),
@@ -95,7 +102,14 @@ impl JsonValue {
     /// Extract as `u64`.
     pub fn as_u64(&self) -> Result<u64> {
         match self {
-            JsonValue::Number(v) if *v >= 0.0 && v.is_finite() => Ok(*v as u64),
+            JsonValue::Number(v)
+                if *v >= 0.0
+                    && *v < u64::MAX as f64
+                    && *v < 9007199254740992.
+                    && v.fract() == 0. =>
+            {
+                Ok(*v as u64)
+            }
             _ => Err(MiceError::ParseError(
                 "expected non-negative integer JSON number".to_string(),
             )),
@@ -393,6 +407,9 @@ impl<'a> Parser<'a> {
         let val = num_str
             .parse::<f64>()
             .map_err(|_| MiceError::ParseError(format!("invalid JSON number '{num_str}'")))?;
+        if !val.is_finite() {
+            return Err(MiceError::ParseError("nonfinite JSON number".into()));
+        }
         Ok(JsonValue::Number(val))
     }
 
@@ -437,7 +454,9 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value()?;
-            map.insert(key, val);
+            if map.insert(key.clone(), val).is_some() {
+                return Err(MiceError::ParseError(format!("duplicate JSON key '{key}'")));
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,

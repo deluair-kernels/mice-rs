@@ -17,6 +17,7 @@ echo "[2/6] Running zero-leakage and core purity checks..."
 python3 - <<'PY'
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 root = Path(".")
@@ -33,11 +34,19 @@ forbidden_hex = [
     "40676d61696c2e636f6d",    # personal email domain
 ]
 forbidden = [bytes.fromhex(h).decode("ascii") for h in forbidden_hex]
-skip_dirs = {".git", "target", "__pycache__", ".venv", ".pytest_cache"}
 leaks = []
-for p in root.rglob("*"):
-    if not p.is_file() or any(part in skip_dirs for part in p.parts):
+junk = {".status", ".prompt.txt", ".runner.sh", ".run.log", ".events.jsonl", ".last.md"}
+tracked = subprocess.check_output(["git","ls-files","-z"]).decode().split("\0")
+for f in filter(None,tracked):
+    p=Path(f)
+    if p.name in junk or p.suffix in {".DONE",".log",".dta"} or {"target","__pycache__"}.intersection(p.parts):
+        raise SystemExit(f"Forbidden tracked file {p}")
+    if p.stat().st_size > 3_000_000:
+        raise SystemExit(f"Oversize tracked file {p}")
+for f in subprocess.check_output(["git","ls-files","-co","--exclude-standard","-z"]).decode().split("\0"):
+    if not f:
         continue
+    p = root / f
     try:
         txt = p.read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -84,34 +93,49 @@ echo "[6/6] Running ruff check and idempotent live parity/scale check..."
 uvx ruff check benchmarks/
 TMP_BENCH_JSON="$(mktemp -t mice_rs_verify.XXXXXX.json)"
 trap 'rm -f "$TMP_BENCH_JSON"' EXIT
-uv run --with numpy,scipy python3 benchmarks/run_benchmarks.py --check --out "$TMP_BENCH_JSON"
+PYTHON="${MICE_PYTHON:-/tmp/sota-venv/bin/python}"
+if [[ ! -x "$PYTHON" ]]; then PYTHON=python3; fi
+"$PYTHON" benchmarks/run_benchmarks.py --out "$TMP_BENCH_JSON"
 
-python3 - "$TMP_BENCH_JSON" <<'PY'
+python3 - "$TMP_BENCH_JSON" <<'PYVERIFY'
+import hashlib
 import json
 import math
 from pathlib import Path
+from statistics import median,mean
 import sys
 
-live = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-committed = json.loads(Path("benchmarks/results.json").read_text(encoding="utf-8"))
-
-for label, data in (("live", live), ("committed", committed)):
-    rust_ms = data["engines"]["rust_m5"]["median_ms"]
-    py_ms = data["engines"]["python_m5"]["median_ms"]
-    max_abs = data["parity"]["max_abs_diff"]
-    if not (math.isfinite(rust_ms) and rust_ms > 0 and math.isfinite(py_ms) and py_ms > 0):
-        print(f"ERROR: Invalid benchmark timings in {label} receipt", file=sys.stderr)
-        sys.exit(1)
-    if not (math.isfinite(max_abs) and max_abs <= 1e-10):
-        print(f"ERROR: {label} parity max_abs_diff={max_abs} exceeds 1e-10", file=sys.stderr)
-        sys.exit(1)
-
-print(
-    f"Benchmark check verified (idempotent): "
-    f"live rust_ms={live['engines']['rust_m5']['median_ms']:.3f} ({live['engines']['rust_m5']['threads']} threads), "
-    f"py_ms={live['engines']['python_m5']['median_ms']:.3f}, "
-    f"max_abs_diff={live['parity']['max_abs_diff']:.3e}"
-)
-PY
+data = Path("data/nlswork.csv")
+digest = hashlib.sha256(data.read_bytes()).hexdigest()
+live = json.loads(Path(sys.argv[1]).read_text())
+saved = json.loads(Path("benchmarks/results.json").read_text())
+if digest not in Path("data/MANIFEST.md").read_text() or live["sha256"] != saved["sha256"]:
+    raise SystemExit("Panel or completion checksum mismatch")
+for receipt in (live,saved):
+    runs=receipt["runs"]
+    if runs<7 or receipt["sha256"][data.name]!=digest:
+        raise SystemExit("Invalid receipt metadata")
+    for task in ("pmm","pool"):
+        engines=receipt[task]
+        if set(engines)!={"Rust","Clang","Stata","Python","R"}:
+            raise SystemExit("Missing engine")
+        for name,record in engines.items():
+            for key in ("wall_ms","kernel_ms"):
+                series=record[key]
+                if len(series)!=runs or not all(math.isfinite(v) and v>0 for v in series) or median(series)!=record["median_"+key]:
+                    raise SystemExit(f"Invalid {task} {name} {key}")
+            if len(record["outputs"])!=runs or any(len(out)!=(1 if task=="pmm" else 5) or not all(map(math.isfinite,out)) for out in record["outputs"]):
+                raise SystemExit("Missing engine observations")
+            if task=="pool":
+                err=max(abs(a-b) for x,y in zip(record["outputs"],engines["Rust"]["outputs"]) for a,b in zip(x,y))
+                if err!=record["max_abs_vs_rust"] or err>1e-10:
+                    raise SystemExit(f"Failed {name} parity")
+            elif mean(out[0] for out in record["outputs"])!=record["mean_imputed_years"]:
+                raise SystemExit(f"Invalid {name} PMM summary")
+    errors=list(receipt["empirical"]["reference_errors"].values())+[receipt["reference"][k] for k in ("pooling","mvn_em")]
+    if not all(0<=x<=1e-10 for x in errors):
+        raise SystemExit("Independent reference error")
+print("Verified panel hashes, seven-run medians and absolute parity within 1e-10.")
+PYVERIFY
 
 echo "All local verification checks passed cleanly."

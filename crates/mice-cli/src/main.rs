@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 fn print_usage() {
     println!(
-        "mice {} — Parallel MICE / Schafer MVN / Rubin Pooling Engine\n\
+        "mice {} | Parallel MICE / Schafer MVN / Rubin Pooling Engine\n\
          \n\
          USAGE:\n\
            mice <SUBCOMMAND> --input <path.json> [--pretty]\n\
@@ -103,6 +103,12 @@ fn parse_dataset(obj: &BTreeMap<String, JsonValue>) -> Result<Dataset> {
         None => vec![ColumnType::Continuous; names.len()],
     };
 
+    if let Some(csv) = obj.get("csv") {
+        if obj.contains_key("columns") {
+            return Err(MiceError::InvalidInput("choose csv or columns".into()));
+        }
+        return Dataset::from_csv(&read_input(csv.as_str()?)?, names, types);
+    }
     let cols_val = obj
         .get("columns")
         .ok_or_else(|| MiceError::InvalidInput("dataset missing 'columns'".to_string()))?;
@@ -152,6 +158,9 @@ fn parse_analysis_model(obj: &BTreeMap<String, JsonValue>) -> Result<AnalysisMod
         .get("model")
         .ok_or_else(|| MiceError::InvalidInput("estimate missing 'model'".to_string()))?
         .as_str()?;
+    if kind != "ols" && obj.contains_key("vce") {
+        return Err(MiceError::InvalidInput("vce options require OLS".into()));
+    }
     match kind {
         "mean" => {
             let variable = obj
@@ -178,6 +187,33 @@ fn parse_analysis_model(obj: &BTreeMap<String, JsonValue>) -> Result<AnalysisMod
                 predictors.push(v.as_str()?.to_string());
             }
             Ok(match kind {
+                "ols" if obj.contains_key("vce") => {
+                    use mice_core::Covariance;
+                    let required = |key: &str| {
+                        obj.get(key)
+                            .ok_or_else(|| MiceError::InvalidInput(format!("missing {key}")))
+                    };
+                    let covariance = match required("vce")?.as_str()? {
+                        v @ ("hc0" | "hc1" | "hc2" | "hc3") => {
+                            Covariance::Hc(v.as_bytes()[2] - b'0')
+                        }
+                        v @ ("crv1" | "crv2" | "crv3") => Covariance::Cluster(
+                            required("cluster")?.as_str()?.into(),
+                            v.as_bytes()[3] - b'0',
+                        ),
+                        "hac" => Covariance::Hac(required("lags")?.as_usize()?),
+                        "bootstrap" => Covariance::Bootstrap(
+                            required("reps")?.as_usize()?,
+                            required("seed")?.as_u64()?,
+                        ),
+                        v => return Err(MiceError::InvalidInput(format!("unknown vce {v}"))),
+                    };
+                    AnalysisModel::RobustOls {
+                        outcome,
+                        predictors,
+                        covariance,
+                    }
+                }
                 "ols" => AnalysisModel::Ols {
                     outcome,
                     predictors,

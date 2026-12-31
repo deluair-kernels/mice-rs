@@ -161,6 +161,25 @@ pub fn mvn_em(
             "MVN requires n > p >= 1 (got n={n}, p={p})"
         )));
     }
+    if names.len() != p
+        || missing.len() != p
+        || data.iter().zip(missing).any(|(col, mask)| {
+            col.len() != n
+                || mask.len() != n
+                || col.iter().zip(mask).any(|(v, m)| !*m && !v.is_finite())
+        })
+    {
+        return Err(MiceError::InvalidInput(
+            "invalid MVN dimensions or observed values".into(),
+        ));
+    }
+    if max_iter == 0
+        || !tol.is_finite()
+        || tol <= 0.
+        || matches!(prior,MvnPrior::Ridge(df) if !df.is_finite() || df<0.)
+    {
+        return Err(MiceError::InvalidInput("invalid EM settings".into()));
+    }
     let patterns = extract_patterns(data, missing, n, p);
 
     // Initialize mu and diagonal Sigma from observed entries
@@ -197,6 +216,9 @@ pub fn mvn_em(
         sigma[c * p + c] = obs_vars[c];
     }
 
+    // Accumulate moments around a fixed origin to avoid subtracting
+    // squared levels for columns with large offsets and small spreads.
+    let origin = mu.clone();
     let mut log_lik_history = Vec::new();
     let mut converged = false;
     let mut iterations = 0;
@@ -212,9 +234,10 @@ pub fn mvn_em(
                 // Completely missing row: conditional expectation is mu, conditional cov is Sigma
                 let k_rows = pat.rows.len() as f64;
                 for j in 0..p {
-                    s1[j] += k_rows * mu[j];
+                    s1[j] += k_rows * (mu[j] - origin[j]);
                     for l in 0..p {
-                        s2[j * p + l] += k_rows * (mu[j] * mu[l] + sigma[j * p + l]);
+                        s2[j * p + l] +=
+                            k_rows * ((mu[j] - origin[j]) * (mu[l] - origin[l]) + sigma[j * p + l]);
                     }
                 }
                 continue;
@@ -240,11 +263,10 @@ pub fn mvn_em(
                 log_det_oo += 2.0 * chol_oo[a * po + a].ln();
             }
 
+            let mut y_hat = vec![0.0_f64; p];
             for &r in &pat.rows {
-                // Build completed conditional expectation vector y_hat for row r
-                let mut y_hat = vec![0.0_f64; p];
                 for &o in &pat.obs_cols {
-                    y_hat[o] = data[o][r];
+                    y_hat[o] = data[o][r] - origin[o];
                 }
                 // Observed-data Mahalanobis distance: -(y_O - mu_O)^T (-G_OO) (y_O - mu_O)
                 let mut quad = 0.0_f64;
@@ -264,7 +286,7 @@ pub fn mvn_em(
                         // G[m, o] = (Sigma_MO * Sigma_OO^-1)[m, o]
                         val += g[m * p + o] * (data[o][r] - mu[o]);
                     }
-                    y_hat[m] = val;
+                    y_hat[m] = val - origin[m];
                 }
 
                 for j in 0..p {
@@ -286,11 +308,15 @@ pub fn mvn_em(
         log_lik_history.push(obs_ll);
 
         let inv_n = 1.0 / (n as f64);
-        let new_mu: Vec<f64> = s1.iter().map(|&v| v * inv_n).collect();
+        let new_mu: Vec<f64> = s1
+            .iter()
+            .zip(&origin)
+            .map(|(&v, o)| o + v * inv_n)
+            .collect();
         let mut new_sigma = vec![0.0_f64; p * p];
         for j in 0..p {
             for l in j..p {
-                let mut val = s2[j * p + l] * inv_n - new_mu[j] * new_mu[l];
+                let mut val = s2[j * p + l] * inv_n - (s1[j] * inv_n) * (s1[l] * inv_n);
                 if j == l {
                     val = val.max(1e-10);
                 }
@@ -464,7 +490,10 @@ pub fn impute_mvn(dataset: &Dataset, config: &MvnConfig) -> Result<MvnResult> {
         .map(|v| v.get())
         .unwrap_or(1);
     let threads_used = config.threads.unwrap_or(avail).max(1).min(config.m);
-    let total_iters = config.burn_in + config.burn_between;
+    let total_iters = config
+        .burn_in
+        .checked_add(config.burn_between)
+        .ok_or_else(|| MiceError::InvalidInput("iteration count overflow".into()))?;
 
     type ChainOut = (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>);
     let mut chain_slots: Vec<Option<Result<ChainOut>>> = (0..config.m).map(|_| None).collect();
@@ -615,18 +644,22 @@ fn run_mvn_chain(
             }
             let chol_mo = cholesky_with_jitter(&sig_mo, pm)?;
 
+            let mut z = vec![0.; pm];
             for &r in &pat.rows {
-                let mut cond_mu = Vec::with_capacity(pm);
-                for &m in &pat.mis_cols {
+                for v in &mut z {
+                    *v = rng.normal();
+                }
+                for (a, &m) in pat.mis_cols.iter().enumerate() {
                     let mut val = mu[m];
                     for &o in &pat.obs_cols {
                         val += g[m * p + o] * (y[o][r] - mu[o]);
                     }
-                    cond_mu.push(val);
-                }
-                let draw = rng.mvn_from_chol(&cond_mu, &chol_mo)?;
-                for (local_m, &m_col) in pat.mis_cols.iter().enumerate() {
-                    y[m_col][r] = draw[local_m];
+                    let noise: f64 = chol_mo[a * pm..a * pm + a + 1]
+                        .iter()
+                        .zip(&z)
+                        .map(|(l, z)| l * z)
+                        .sum();
+                    y[m][r] = val + noise;
                 }
             }
         }
